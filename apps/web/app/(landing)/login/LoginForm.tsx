@@ -6,37 +6,57 @@ import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { Button } from "@/components/Button";
 import { Button as UIButton } from "@/components/ui/button";
-import { SectionDescription } from "@/components/Typography";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { signIn } from "@/utils/auth-client";
+import { signIn, signInWithOauth2 } from "@/utils/auth-client";
 import { WELCOME_PATH } from "@/utils/config";
 import { toastError } from "@/components/Toast";
 import { isInternalPath } from "@/utils/path";
 import { getPossessiveBrandName } from "@/utils/branding";
 
-export function LoginForm({ showLocalBypass }: { showLocalBypass: boolean }) {
+export function LoginForm({
+  useGoogleOauthEmulator,
+}: {
+  useGoogleOauthEmulator: boolean;
+}) {
   const searchParams = useSearchParams();
   const next = searchParams?.get("next");
   const { callbackURL, errorCallbackURL } = getAuthCallbackUrls(next);
 
   const [loadingGoogle, setLoadingGoogle] = useState(false);
   const [loadingMicrosoft, setLoadingMicrosoft] = useState(false);
-  const [loadingLocalBypass, setLoadingLocalBypass] = useState(false);
 
   const handleGoogleSignIn = async () => {
-    await handleSocialSignIn({
-      provider: "google",
-      providerName: "Google",
-      callbackURL,
-      errorCallbackURL,
-      setLoading: setLoadingGoogle,
-    });
+    setLoadingGoogle(true);
+    try {
+      if (useGoogleOauthEmulator) {
+        await signInWithOauth2({
+          providerId: "google",
+          errorCallbackURL,
+          callbackURL,
+        });
+      } else {
+        await signIn.social({
+          provider: "google",
+          errorCallbackURL,
+          callbackURL,
+        });
+      }
+    } catch (error) {
+      console.error("Error signing in with Google:", error);
+      toastError({
+        title: "Error signing in with Google",
+        description: "Please try again or contact support",
+      });
+    } finally {
+      setLoadingGoogle(false);
+    }
   };
 
   const handleMicrosoftSignIn = async () => {
@@ -49,40 +69,6 @@ export function LoginForm({ showLocalBypass }: { showLocalBypass: boolean }) {
     });
   };
 
-  const handleLocalBypassSignIn = async () => {
-    setLoadingLocalBypass(true);
-    try {
-      const response = await fetch("/api/auth/sign-in/local-bypass", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ callbackURL }),
-      });
-
-      if (!response.ok) {
-        throw new Error("Local bypass login failed");
-      }
-
-      const result: { callbackURL?: string } = await response.json();
-
-      window.location.assign(
-        result.callbackURL && isInternalPath(result.callbackURL)
-          ? result.callbackURL
-          : callbackURL,
-      );
-    } catch (error) {
-      console.error("Error signing in with local bypass:", error);
-      toastError({
-        title: "Error bypassing login",
-        description:
-          "Ensure LOCAL_AUTH_BYPASS_ENABLED=true in your local environment.",
-      });
-    } finally {
-      setLoadingLocalBypass(false);
-    }
-  };
-
   return (
     <div className="flex flex-col justify-center gap-2 px-4 sm:px-16">
       <Dialog>
@@ -91,7 +77,7 @@ export function LoginForm({ showLocalBypass }: { showLocalBypass: boolean }) {
             <span className="flex items-center justify-center">
               <Image
                 src="/images/google.svg"
-                alt=""
+                alt="Google"
                 width={24}
                 height={24}
                 unoptimized
@@ -104,7 +90,7 @@ export function LoginForm({ showLocalBypass }: { showLocalBypass: boolean }) {
           <DialogHeader>
             <DialogTitle>Sign in</DialogTitle>
           </DialogHeader>
-          <SectionDescription>
+          <DialogDescription className="mt-1 text-sm leading-6 text-slate-700 dark:text-foreground">
             {getPossessiveBrandName()} use and transfer of information received
             from Google APIs to any other app will adhere to{" "}
             <a
@@ -114,7 +100,7 @@ export function LoginForm({ showLocalBypass }: { showLocalBypass: boolean }) {
               Google API Services User Data
             </a>{" "}
             Policy, including the Limited Use requirements.
-          </SectionDescription>
+          </DialogDescription>
           <div>
             <Button loading={loadingGoogle} onClick={handleGoogleSignIn}>
               I agree
@@ -131,7 +117,7 @@ export function LoginForm({ showLocalBypass }: { showLocalBypass: boolean }) {
         <span className="flex items-center justify-center">
           <Image
             src="/images/microsoft.svg"
-            alt=""
+            alt="Microsoft"
             width={24}
             height={24}
             unoptimized
@@ -148,17 +134,6 @@ export function LoginForm({ showLocalBypass }: { showLocalBypass: boolean }) {
       >
         <Link href="/login/sso">Sign in with SSO</Link>
       </UIButton>
-
-      {showLocalBypass && (
-        <Button
-          size="2xl"
-          color="white"
-          loading={loadingLocalBypass}
-          onClick={handleLocalBypassSignIn}
-        >
-          Bypass login (local only)
-        </Button>
-      )}
     </div>
   );
 }

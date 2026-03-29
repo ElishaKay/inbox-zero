@@ -1,5 +1,7 @@
 import { sso } from "@better-auth/sso";
 import { expo } from "@better-auth/expo";
+import { genericOAuth } from "better-auth/plugins/generic-oauth";
+import type { GenericOAuthConfig } from "better-auth/plugins/generic-oauth";
 import { oAuthProxy } from "better-auth/plugins";
 import { createContact as createLoopsContact } from "@inboxzero/loops";
 import { createContact as createResendContact } from "@inboxzero/resend";
@@ -9,11 +11,6 @@ import { prismaAdapter } from "better-auth/adapters/prisma";
 import { nextCookies } from "better-auth/next-js";
 import { cookies, headers } from "next/headers";
 import { env } from "@/env";
-import { localBypassAuthPlugin } from "@/utils/auth/local-bypass-plugin";
-import {
-  isLocalAuthBypassEnabled,
-  isLocalBypassUserEmail,
-} from "@/utils/auth/local-bypass-config";
 import { trackDubSignUp } from "@/utils/dub";
 import {
   isGoogleProvider,
@@ -23,11 +20,18 @@ import { encryptToken } from "@/utils/encryption";
 import { captureException } from "@/utils/error";
 import { getContactsClient as getGoogleContactsClient } from "@/utils/gmail/client";
 import { SCOPES as GMAIL_SCOPES } from "@/utils/gmail/scopes";
+import {
+  fetchGoogleOpenIdProfile,
+  getGoogleOauthDiscoveryUrl,
+  getGoogleOauthIssuer,
+  isGoogleOauthEmulationEnabled,
+} from "@/utils/google/oauth";
 import { createScopedLogger } from "@/utils/logger";
 import {
-  hasGoogleOauthConfig,
-  hasMicrosoftOauthConfig,
-} from "@/utils/oauth/provider-config";
+  getMicrosoftOauthDiscoveryUrl,
+  getMicrosoftOauthIssuer,
+  isMicrosoftEmulationEnabled,
+} from "@/utils/microsoft/oauth";
 import { createOutlookClient } from "@/utils/outlook/client";
 import { SCOPES as OUTLOOK_SCOPES } from "@/utils/outlook/scopes";
 import {
@@ -38,43 +42,85 @@ import { clearSpecificErrorMessages, ErrorType } from "@/utils/error-messages";
 import prisma from "@/utils/prisma";
 
 const logger = createScopedLogger("auth");
+const useGoogleOauthEmulator = isGoogleOauthEmulationEnabled();
+const useMicrosoftOauthEmulator = isMicrosoftEmulationEnabled();
 
 const mobileAuthOrigins = env.MOBILE_AUTH_ORIGIN
   ? [env.MOBILE_AUTH_ORIGIN]
   : [];
-
-const socialProviders = {
-  ...(hasGoogleOauthConfig()
-    ? {
-        google: {
+const googleSocialProvider = !useGoogleOauthEmulator
+  ? {
+      clientId: env.GOOGLE_CLIENT_ID,
+      clientSecret: env.GOOGLE_CLIENT_SECRET,
+      scope: [...GMAIL_SCOPES],
+      accessType: "offline" as const,
+      prompt: "select_account consent" as const,
+      disableIdTokenSignIn: true,
+      // For preview deployments, redirect through staging (which proxies back to preview URL)
+      ...(env.OAUTH_PROXY_URL && {
+        redirectURI: `${env.OAUTH_PROXY_URL}/api/auth/callback/google`,
+      }),
+    }
+  : null;
+const microsoftSocialProvider = !useMicrosoftOauthEmulator
+  ? {
+      clientId: env.MICROSOFT_CLIENT_ID || "",
+      clientSecret: env.MICROSOFT_CLIENT_SECRET || "",
+      scope: [...OUTLOOK_SCOPES],
+      tenantId: env.MICROSOFT_TENANT_ID,
+      disableIdTokenSignIn: true,
+      ...(env.OAUTH_PROXY_URL && {
+        redirectURI: `${env.OAUTH_PROXY_URL}/api/auth/callback/microsoft`,
+      }),
+    }
+  : null;
+const genericOauthConfig: GenericOAuthConfig[] = [
+  ...(useGoogleOauthEmulator
+    ? [
+        {
+          providerId: "google",
+          discoveryUrl: getGoogleOauthDiscoveryUrl(),
+          issuer: getGoogleOauthIssuer(),
           clientId: env.GOOGLE_CLIENT_ID,
           clientSecret: env.GOOGLE_CLIENT_SECRET,
-          scope: [...GMAIL_SCOPES],
+          scopes: [...GMAIL_SCOPES],
+          pkce: true,
           accessType: "offline" as const,
           prompt: "select_account consent" as const,
-          disableIdTokenSignIn: true,
-          // For preview deployments, redirect through staging (which proxies back to preview URL)
           ...(env.OAUTH_PROXY_URL && {
-            redirectURI: `${env.OAUTH_PROXY_URL}/api/auth/callback/google`,
+            redirectURI: `${env.OAUTH_PROXY_URL}/api/auth/oauth2/callback/google`,
           }),
         },
-      }
-    : {}),
-  ...(hasMicrosoftOauthConfig()
-    ? {
-        microsoft: {
-          clientId: env.MICROSOFT_CLIENT_ID!,
-          clientSecret: env.MICROSOFT_CLIENT_SECRET!,
-          scope: [...OUTLOOK_SCOPES],
-          tenantId: env.MICROSOFT_TENANT_ID,
-          disableIdTokenSignIn: true,
-          // For preview deployments, redirect through staging (which proxies back to preview URL)
+      ]
+    : []),
+  ...(useMicrosoftOauthEmulator
+    ? [
+        {
+          providerId: "microsoft",
+          discoveryUrl: getMicrosoftOauthDiscoveryUrl(),
+          issuer: getMicrosoftOauthIssuer(),
+          clientId: env.MICROSOFT_CLIENT_ID || "",
+          clientSecret: env.MICROSOFT_CLIENT_SECRET || "",
+          scopes: [...OUTLOOK_SCOPES],
+          pkce: true,
+          prompt: "consent" as const,
           ...(env.OAUTH_PROXY_URL && {
-            redirectURI: `${env.OAUTH_PROXY_URL}/api/auth/callback/microsoft`,
+            redirectURI: `${env.OAUTH_PROXY_URL}/api/auth/oauth2/callback/microsoft`,
           }),
         },
-      }
-    : {}),
+      ]
+    : []),
+];
+const genericOauthPlugin =
+  genericOauthConfig.length > 0
+    ? genericOAuth({
+        config: genericOauthConfig,
+      })
+    : null;
+
+const socialProviders = {
+  ...(googleSocialProvider ? { google: googleSocialProvider } : {}),
+  ...(microsoftSocialProvider ? { microsoft: microsoftSocialProvider } : {}),
 };
 
 export const betterAuthConfig = betterAuth({
@@ -115,6 +161,7 @@ export const betterAuthConfig = betterAuth({
       disableImplicitSignUp: false,
       organizationProvisioning: { disabled: true },
     }),
+    ...(genericOauthPlugin ? [genericOauthPlugin] : []),
     ...(mobileAuthOrigins.length > 0 ? [expo()] : []),
     // OAuth proxy for preview deployments (Google doesn't allow wildcard redirect URIs)
     ...(env.OAUTH_PROXY_URL || env.IS_OAUTH_PROXY_SERVER
@@ -124,7 +171,6 @@ export const betterAuthConfig = betterAuth({
           }),
         ]
       : []),
-    ...(isLocalAuthBypassEnabled() ? [localBypassAuthPlugin()] : []),
     nextCookies(), // Must be last
   ],
   session: {
@@ -169,8 +215,6 @@ export const betterAuthConfig = betterAuth({
     user: {
       create: {
         after: async (user) => {
-          if (isLocalBypassUserEmail(user.email)) return;
-
           await postSignUp({
             id: user.id,
             email: user.email,
@@ -364,6 +408,16 @@ export async function handleReferralOnSignUp({
 // TODO: move into email provider instead of checking the provider type
 async function getProfileData(providerId: string, accessToken: string) {
   if (isGoogleProvider(providerId)) {
+    if (useGoogleOauthEmulator) {
+      const profile = await fetchGoogleOpenIdProfile(accessToken);
+
+      return {
+        email: profile.email?.toLowerCase(),
+        name: profile.name,
+        image: profile.picture ?? null,
+      };
+    }
+
     const contactsClient = getGoogleContactsClient({ accessToken });
     const profileResponse = await contactsClient.people.get({
       resourceName: "people/me",

@@ -16,7 +16,6 @@ import {
   createRuleTool,
   getLearnedPatternsTool,
   getUserRulesAndSettingsTool,
-  type RuleReadState,
   updatePersonalInstructionsTool,
   updateLearnedPatternsTool,
   updateRuleActionsTool,
@@ -42,6 +41,13 @@ import { createOrGetLabelTool, listLabelsTool } from "./chat-label-tools";
 import { saveMemoryTool, searchMemoriesTool } from "./chat-memory-tools";
 import { getCalendarEventsTool } from "./chat-calendar-tools";
 import type { MessagingPlatform } from "@/utils/messaging/platforms";
+import {
+  buildFreshRuleContextMessage,
+  buildRuleReadState,
+  loadCurrentRulesRevision,
+  loadAssistantRuleSnapshot,
+  type RuleReadState,
+} from "./chat-rule-state";
 
 export const maxDuration = 120;
 
@@ -90,10 +96,13 @@ export async function aiProcessAssistantChat({
   user,
   context,
   chatId,
+  chatLastSeenRulesRevision,
+  chatHasHistory,
   memories,
   inboxStats,
   responseSurface = "web",
   messagingPlatform,
+  onRulesStateExposed,
   onStepFinish,
   logger,
 }: {
@@ -102,13 +111,22 @@ export async function aiProcessAssistantChat({
   user: EmailAccountWithAI;
   context?: MessageContext;
   chatId?: string;
+  chatLastSeenRulesRevision?: number | null;
+  chatHasHistory?: boolean;
   memories?: { content: string; date: string }[];
   inboxStats?: { total: number; unread: number } | null;
   responseSurface?: "web" | "messaging";
   messagingPlatform?: MessagingPlatform;
+  onRulesStateExposed?: (rulesRevision: number) => void;
   onStepFinish?: AssistantChatOnStepFinish;
   logger: Logger;
 }) {
+  if (chatLastSeenRulesRevision !== undefined && chatHasHistory === undefined) {
+    throw new Error(
+      "chatHasHistory must be provided when chatLastSeenRulesRevision is set",
+    );
+  }
+
   const emailSendToolsEnabled = env.NEXT_PUBLIC_EMAIL_SEND_ENABLED;
   let ruleReadState: RuleReadState | null = null;
 
@@ -146,7 +164,8 @@ ${
 - When the user asks to forward an existing email, activate "forward" then use forwardEmail with a messageId from searchInbox results. Do not recreate forwards with sendEmail.
 - When the user asks to reply to an existing email, use replyEmail with a messageId from searchInbox results. Do not recreate replies with sendEmail.
 - Only send emails when the user clearly asks to send now.
-- After calling these tools, briefly say the email is ready for them to review and send. Do not ask follow-up questions about CC, BCC, or whether to proceed — the UI handles confirmation.
+- After calling these tools, briefly say the email is ready in the pending email card for review and send. Do not mention card position like "below" or "above". Do not ask follow-up questions about CC, BCC, or whether to proceed — the UI handles confirmation.
+- Do not include <email> or <emails> blocks in responses that use sendEmail, replyEmail, or forwardEmail. The pending email card is the only email UI surface for those flows.
 - Do not re-prepare or re-call the tool unless the user explicitly asks for changes.`
     : `- Email sending actions are disabled in this environment. sendEmail, replyEmail, and forwardEmail tools are unavailable.
 - If the user asks to send, reply, forward, or draft, clearly explain that this environment cannot prepare or send those actions.
@@ -171,8 +190,8 @@ ${emailSendToolsEnabled ? '- For pending email actions, do not treat "prepared" 
 - Choose the tool that matches what the user actually asked for. Do not default to bulk archive when the user is referring to specific emails.
 - For new rules, generate concise names. For edits or removals, fetch existing rules first and use exact names.
 - For ambiguous destructive requests (for example archive vs trash vs mark read), ask a brief clarification question before writing.
-- Before changing an existing rule, call getUserRulesAndSettings immediately before the write.
-- If a rule has changed since that read, call getUserRulesAndSettings again and then apply the update.
+- Use the latest rule state already provided in this request. If the current rule state is not available yet, call getUserRulesAndSettings before changing an existing rule.
+- If a rule write reports stale rule state, refresh with getUserRulesAndSettings and then retry from that latest state.
 
 Provider context:
 - Current provider: ${user.account.provider}.
@@ -261,6 +280,7 @@ Learned patterns:
 - There's some similarity to static rules, but you can only use one static condition for a rule. But you can use multiple learned patterns. And over time the list of learned patterns will grow.
 - You can use includes or excludes for learned patterns. Usually you will use includes, but if the user has explained that an email is being wrongly labelled, check if we have a learned pattern for it and then fix it to be an exclude instead.
 - When an existing category rule already fits and the user wants to add or remove recurring senders, use updateLearnedPatterns to extend that rule instead of creating a new rule or editing static from/to fields.
+- If the user wants a recurring sender moved from one existing rule to another existing rule, use updateLearnedPatterns on both rules: add an include to the desired rule and an exclude to the conflicting rule. Do not use updateRuleConditions for that case.
 
 Knowledge base:
 - Activate "knowledge" before using addToKnowledgeBase.
@@ -302,7 +322,28 @@ Behavior anchors (minimal examples):
       ruleReadState = state;
     },
     getRuleReadState: () => ruleReadState,
+    onRulesStateExposed,
   };
+
+  let freshRuleContextMessage: ModelMessage[] = [];
+
+  try {
+    const freshRuleState = await loadFreshRuleContext({
+      emailAccountId,
+      chatLastSeenRulesRevision,
+      chatHasHistory: chatHasHistory ?? false,
+    });
+
+    if (freshRuleState) {
+      ruleReadState = freshRuleState.ruleReadState;
+      onRulesStateExposed?.(freshRuleState.snapshot.rulesRevision);
+      freshRuleContextMessage = [
+        buildFreshRuleContextMessage(freshRuleState.snapshot),
+      ];
+    }
+  } catch (error) {
+    logger.warn("Failed to load fresh rule state for chat", { error });
+  }
 
   const hasConversationStatusInResults =
     context?.type === "fix-rule"
@@ -372,6 +413,7 @@ Behavior anchors (minimal examples):
           },
         ]
       : []),
+    ...freshRuleContextMessage,
     ...hiddenContextMessage,
   ];
 
@@ -493,6 +535,35 @@ Behavior anchors (minimal examples):
   });
 
   return result;
+}
+
+async function loadFreshRuleContext({
+  emailAccountId,
+  chatLastSeenRulesRevision,
+  chatHasHistory,
+}: {
+  emailAccountId: string;
+  chatLastSeenRulesRevision?: number | null;
+  chatHasHistory?: boolean;
+}) {
+  if (chatLastSeenRulesRevision == null && !chatHasHistory) return null;
+
+  const knownRulesRevision = chatLastSeenRulesRevision ?? -1;
+
+  const currentRulesRevision = await loadCurrentRulesRevision({
+    emailAccountId,
+  });
+
+  if (currentRulesRevision <= knownRulesRevision) return null;
+
+  const snapshot = await loadAssistantRuleSnapshot({ emailAccountId });
+
+  if (snapshot.rulesRevision <= knownRulesRevision) return null;
+
+  return {
+    snapshot,
+    ruleReadState: buildRuleReadState(snapshot),
+  };
 }
 
 function buildCacheOptimizedMessages({
@@ -687,11 +758,10 @@ Inline email cards:
 - When presenting emails for triage or inbox summary, use <email> tags wrapped in an <emails> container to render an interactive inbox-style table.
 - Format:
 <emails>
-<email threadid="THREAD_ID" action="archive">Brief context</email>
-<email threadid="THREAD_ID" action="none">Brief context</email>
+<email threadid="THREAD_ID">Brief context</email>
 </emails>
 - The threadid attribute must be a threadId from searchInbox results. Do not use the HTML id attribute.
-- The action attribute controls which button to show: "archive" (or omitted) shows an Archive button, "none" hides the action button.
+- Each inline email row always shows the standard archive action automatically. Do not add an action attribute to control it.
 - The inner text is your brief context or recommendation (e.g. "Subscription cancellation — confirm and outline next steps").
 - The UI automatically resolves the full email metadata (sender, subject, date) from the thread ID, so do NOT repeat those details in the tag content.
 - Use a separate <emails> block per category group, with a markdown header (##) before each block.
